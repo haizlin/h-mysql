@@ -105,6 +105,30 @@ export default class Base {
     }
 
     /**
+     * 结构性语法位（ORDER BY / GROUP BY / HAVING 等无法使用值转义防护的位置）安全校验
+     * 仅允许标识符、别名、方向词与比较运算符；拒绝引号、括号、分号、注释等可逃逸字符
+     * @param value 待校验的表达式
+     * @param pattern 白名单正则
+     * @param method 调用方法名（用于错误提示定位）
+     */
+    _checkExpressionWhitelist(value: string, pattern: RegExp, method: string) {
+        if (!pattern.test(value)) {
+            throw new Error('[h-mysql] ' + method + ' 参数包含非法字符，仅允许字段名/别名/asc/desc/比较符等简单表达式!');
+        }
+    }
+
+    /**
+     * LIMIT 位参数数值化：兼容数字与数字字符串，非数值直接抛错，杜绝拼接注入
+     */
+    _normalizeLimitNumber(value: any, method: string): number {
+        let num = Math.floor(Number(value));
+        if (!Number.isFinite(num) || num < 0) {
+            throw new Error('[h-mysql] ' + method + ' 的参数必须为非负整数!');
+        }
+        return num;
+    }
+
+    /**
      * order排序
      * order(['id','number asc'])  | order('id desc')
      * @param opt 
@@ -119,6 +143,9 @@ export default class Base {
         if (opt === '' || opt.length === 0 || opt === undefined) {
             this.sqlObj.order = '';
         } else {
+            // ORDER BY 属结构性语法位（数字型注入经典入口），白名单校验：
+            // 覆盖业务合法形态（`rank` asc、m.start_time desc、order_id = 0, order_id asc 等）
+            this._checkExpressionWhitelist(String(opt), /^[a-zA-Z0-9_.,\s`+=<>]+$/, 'order()');
             this.sqlObj.order = `${orderby} ${opt}`
         }
 
@@ -128,13 +155,19 @@ export default class Base {
     /**
      * limit
      * @param 不定参数 
-     * limit(10)  | limit(10,20)
+     * limit(10)  | limit(10,20)  | limit([10,20])
      */
-    limit(...args: number[]) {
+    limit(...args: any[]) {
+        // 兼容历史数组传参：limit([10,20]) 等价 limit(10,20)
+        if (args.length === 1 && Array.isArray(args[0])) {
+            args = args[0];
+        }
         if (args.length > 2) {
             throw new Error('limit()的参数为不能大于两个!');
         } else {
-            this.sqlObj.limit = `LIMIT ${args.join(',')}`
+            // LIMIT 属结构性语法位，参数强制数值化（兼容数字字符串），非数值直接抛错
+            let nums = args.map(v => this._normalizeLimitNumber(v, 'limit()'));
+            this.sqlObj.limit = `LIMIT ${nums.join(',')}`
         }
 
         return this
@@ -151,6 +184,13 @@ export default class Base {
             let [begin, end]: number[] = args;
             begin = begin || this.pageNum;
             end = end || this.pageSize;
+
+            // 分页参数强制数值化（兼容数字字符串），非数值直接抛错
+            begin = this._normalizeLimitNumber(begin, 'page()');
+            end = this._normalizeLimitNumber(end, 'page()');
+            if (begin < 1 || end < 1) {
+                throw new Error('page()的参数为两个正整数!');
+            }
 
             begin = (begin - 1) * end;
 
@@ -231,6 +271,10 @@ export default class Base {
      * group('id,name')
      */
     group(field: string) {
+        // GROUP BY 属结构性语法位，白名单校验（业务全部为纯标识符形态）
+        if (field) {
+            this._checkExpressionWhitelist(String(field), /^[a-zA-Z0-9_.,\s`+=<>]+$/, 'group()');
+        }
         this.sqlObj.group = `GROUP BY ${field}`
         return this
     }
@@ -241,6 +285,10 @@ export default class Base {
      * having('count(number)>3')
      */
     having(field: string) {
+        // HAVING 允许聚合表达式（count(*)、比较符），但拒绝引号/分号/注释等可逃逸字符
+        if (field) {
+            this._checkExpressionWhitelist(String(field), /^[a-zA-Z0-9_.,\s`()+\-*%<>=!]+$/, 'having()');
+        }
         this.sqlObj.having = `HAVING ${field}`
         return this
     }

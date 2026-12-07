@@ -120,7 +120,8 @@ export function checkObjType(pre_key: string, val: any) {
             )
         })
     } else {
-        result = `${_escapeField(pre_key)}=${val}`
+        // 非对象值同样走转义，防止值中引号破坏 SQL 结构（注入防护）
+        result = `${_escapeField(pre_key)}=${mysql.escape(checkType(val))}`
     }
     return `(${result}) `
 }
@@ -131,45 +132,53 @@ export function expressionQuery(par_key: string, mark: string, value: any, _type
     let str: string = '';
     let key: string = _escapeField(par_key);
 
+    // 表达式值统一转义：值中的单引号/反斜杠不再破坏 SQL 结构（注入防护）
+    // 注意：where 等值简写路径已由 getWhereToString 外层 mysql.escape 处理，
+    // update/insert 值已由 Base.data() 阶段转义，均勿对该类值二次转义（双重转义会导致数据畸形）
+    let esc = (v: any) => mysql.escape(checkType(v));
+    let btArr: any[] = [];
+    let btStr: string = '';
+
     switch (mark.toUpperCase()) {
         case 'EQ':
-        result = `(${key}='${checkType(value)}')`;
+        result = `(${key}=${esc(value)})`;
         break;
         case 'NEQ':
-        result = `(${key}<>'${checkType(value)}')`;
+        result = `(${key}<>${esc(value)})`;
         break;
         case 'GT':
-        result = `(${key}>'${checkType(value)}')`;
+        result = `(${key}>${esc(value)})`;
         break;
         case 'EGT':
-        result = `(${key}>='${checkType(value)}')`;
+        result = `(${key}>=${esc(value)})`;
         break;
         case 'LT':
-        result = `(${key}<'${checkType(value)}')`;
+        result = `(${key}<${esc(value)})`;
         break;
         case 'ELT':
-        result = `(${key}<='${checkType(value)}')`;
+        result = `(${key}<=${esc(value)})`;
         break;
         case 'LIKE':
-        result = `(${key} LIKE '${checkType(value)}')`;
+        result = `(${key} LIKE ${esc(value)})`;
         break;
         case 'NOTLIKE':
-        result = `(${key} NOT LIKE '${checkType(value)}')`;
+        result = `(${key} NOT LIKE ${esc(value)})`;
         break;
         case 'BETWEEN':
-        result = `(${key} BETWEEN ${value.replace(',', ' AND ')})`;
+        btArr = isType(value, 'array') ? value : String(value).split(',');
+        btStr = btArr.slice(0, 2).map(v => esc(v)).join(' AND ');
+        result = `(${key} BETWEEN ${btStr})`;
         break;
         case 'NOTBETWEEN':
-        result = `(${key} NOT BETWEEN ${value.replace(',', ' AND ')})`;
+        btArr = isType(value, 'array') ? value : String(value).split(',');
+        btStr = btArr.slice(0, 2).map(v => esc(v)).join(' AND ');
+        result = `(${key} NOT BETWEEN ${btStr})`;
         break;
         case 'IN':
             if (isType(value, 'array')) {
-                value.map((v, i) => {
-                    let flag = i !== (value.length - 1) ? ',' : '';
-                    str += "'" + v + "'" + flag;
-                });
+                str = value.map((v) => esc(v)).join(',');
             } else {
-                str = value;
+                str = String(value).split(',').map(v => esc(v)).join(',');
             }
 
             result = `(${key} IN (${str}))`;
@@ -177,24 +186,18 @@ export function expressionQuery(par_key: string, mark: string, value: any, _type
 
         case 'NOTIN':
             if (isType(value, 'array')) {
-                value.map((v, i) => {
-                    let flag = i !== (value.length - 1) ? ',' : '';
-                    str += "'" + v + "'" + flag;
-                });
+                str = value.map((v) => esc(v)).join(',');
             } else {
-                str = value;
+                str = String(value).split(',').map(v => esc(v)).join(',');
             }
 
             result = `(${key} NOT IN (${str}))`;
             break;
         case 'OR':
             if (isType(value, 'array')) {
-                value.map((v, i) => {
-                    let flag = i !== (value.length - 1) ? ',' : '';
-                    str += "'" + v + "'" + flag;
-                });
+                str = value.map((v) => esc(v)).join(',');
             } else {
-                str = value;
+                str = String(value).split(',').map(v => esc(v)).join(',');
             }
 
             result = `(${key} OR (${str}))`;
@@ -206,7 +209,7 @@ export function expressionQuery(par_key: string, mark: string, value: any, _type
             result = `(${key} IS NOT NULL )`;
             break;
         default:
-            result = `(${key}=${checkType(value)})`;
+            result = `(${key}=${esc(value)})`;
     }
     return isLastOne ? `${result} ` : `${result} ${_type} `
 }

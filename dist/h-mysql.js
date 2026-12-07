@@ -1,5 +1,5 @@
 /**
- * h-mysql v1.0.33
+ * h-mysql v1.4.0
  * (c) 2018-2026 haizlin https://github.com/haizlin/h-mysql
  * Licensed MIT
  * Released on: February 1, 2018
@@ -21,6 +21,7 @@ class Core {
       isPool,
       isDebug,
       defaultSqlPre,
+      sqlGuard,
       ...dbConfig
     } = this.config;
     if (isPool) {
@@ -65,6 +66,7 @@ class Core {
         let err = new Error('[h-mysql] 不支持命名占位符 (:name) 语法。h-mysql 的设计是所有值通过 mysql.escape() 内联或 ? 占位符处理。\n' + '如有 JSON 字符串含 :xxx 误识别，请改用 mysql.escape() 转义后再拼接。\n' + 'SQL: ' + sqlstring);
         throw err;
       }
+      this._checkSqlGuard(sqlstring);
     }
     this.sqlObj = {};
     return new Promise((resolve, reject) => {
@@ -182,6 +184,126 @@ class Core {
     }
     return false;
   }
+  _checkSqlGuard(sql) {
+    if (this.config.sqlGuard === false) return;
+    if (typeof sql !== 'string' || sql.length === 0) return;
+    let structure = this._extractSqlStructure(sql);
+    let body = structure.trim();
+    if (body.endsWith(';')) {
+      body = body.slice(0, -1);
+    }
+    if (body.indexOf(';') > -1) {
+      this._throwSqlGuardError('检测到堆叠语句（一次请求只允许执行一条 SQL）', sql);
+    }
+    let dangerRules = [{
+      name: 'SLEEP() 时间盲注函数',
+      pattern: /\bSLEEP\s*\(/i
+    }, {
+      name: 'BENCHMARK() 时间盲注函数',
+      pattern: /\bBENCHMARK\s*\(/i
+    }, {
+      name: 'UPDATEXML() 报错注入函数',
+      pattern: /\bUPDATEXML\s*\(/i
+    }, {
+      name: 'EXTRACTVALUE() 报错注入函数',
+      pattern: /\bEXTRACTVALUE\s*\(/i
+    }, {
+      name: 'FLOOR(RAND()) 主键冲突报错注入',
+      pattern: /\bFLOOR\s*\(\s*RAND\s*\(/i
+    }, {
+      name: 'LOAD_FILE() 文件读取函数',
+      pattern: /\bLOAD_FILE\s*\(/i
+    }, {
+      name: 'LOAD DATA 文件导入语法',
+      pattern: /\bLOAD\s+DATA\b/i
+    }, {
+      name: 'INTO OUTFILE/DUMPFILE 文件写入语法',
+      pattern: /\bINTO\s+(OUTFILE|DUMPFILE)\b/i
+    }, {
+      name: 'GET_LOCK() 锁函数',
+      pattern: /\bGET_LOCK\s*\(/i
+    }, {
+      name: 'information_schema 系统库探测（联合注入取表结构的必经通道，业务运行时零使用）',
+      pattern: /\binformation_schema\b/i
+    }, {
+      name: 'OR 1=1 恒真式注入',
+      pattern: /\bOR\s+1\s*=\s*1\b/i
+    }, {
+      name: 'AND 1=1 恒真式注入',
+      pattern: /\bAND\s+1\s*=\s*1\b/i
+    }];
+    for (let rule of dangerRules) {
+      if (rule.pattern.test(structure)) {
+        this._throwSqlGuardError('检测到危险语法：' + rule.name, sql);
+      }
+    }
+  }
+  _throwSqlGuardError(reason, sql) {
+    console.log(JSON.stringify({
+      type: '[SQL Guard]',
+      action: 'block',
+      '@timestamp': new Date().toISOString(),
+      reason: reason,
+      sql: sql.trim()
+    }));
+    throw new Error('[h-mysql] SQL 注入防护拦截：' + reason + '。\nSQL: ' + sql);
+  }
+  _extractSqlStructure(sql) {
+    let result = '';
+    let len = sql.length;
+    let i = 0;
+    while (i < len) {
+      let ch = sql[i];
+      if (ch === "'" || ch === '"' || ch === '`') {
+        let quote = ch;
+        i++;
+        while (i < len) {
+          if (sql[i] === '\\' && quote !== '`') {
+            i += 2;
+            continue;
+          }
+          if (sql[i] === quote && quote !== '`' && sql[i + 1] === quote) {
+            i += 2;
+            continue;
+          }
+          if (sql[i] === quote) {
+            break;
+          }
+          i++;
+        }
+        i++;
+        result += '?';
+        continue;
+      }
+      if (ch === '#') {
+        while (i < len && sql[i] !== '\n') i++;
+        continue;
+      }
+      if (ch === '-' && sql[i + 1] === '-') {
+        let next = sql[i + 2];
+        if (next === undefined || next === ' ' || next === '\t' || next === '\n' || next === '\r') {
+          while (i < len && sql[i] !== '\n') i++;
+          continue;
+        }
+      }
+      if (ch === '/' && sql[i + 1] === '*') {
+        let isVersionComment = sql[i + 2] === '!';
+        i += 2;
+        while (i < len && !(sql[i] === '*' && sql[i + 1] === '/')) {
+          if (isVersionComment) {
+            result += sql[i];
+          }
+          i++;
+        }
+        i += 2;
+        result += ' ';
+        continue;
+      }
+      result += ch;
+      i++;
+    }
+    return result;
+  }
   async transaction(arg = null) {
     if (typeof arg === 'function') {
       return this.transactByConnection(arg);
@@ -226,6 +348,7 @@ class Core {
           } catch (e) {}
         };
         const tQuery = (sql, values) => new Promise((res, rej) => {
+          _this._checkSqlGuard(String(sql || ''));
           let preTime = new Date().getTime();
           const queryCallback = (qErr, result) => {
             console.log(JSON.stringify({
@@ -395,7 +518,7 @@ function checkObjType(pre_key, val) {
       result = result + expressionQuery(pre_key, item, val[item], _type.toUpperCase(), index === keys.length - 1 - number ? true : false);
     });
   } else {
-    result = `${_escapeField(pre_key)}=${val}`;
+    result = `${_escapeField(pre_key)}=${mysql$1.escape(checkType(val))}`;
   }
   return `(${result}) `;
 }
@@ -403,67 +526,65 @@ function expressionQuery(par_key, mark, value, _type, isLastOne) {
   let result = '';
   let str = '';
   let key = _escapeField(par_key);
+  let esc = v => mysql$1.escape(checkType(v));
+  let btArr = [];
+  let btStr = '';
   switch (mark.toUpperCase()) {
     case 'EQ':
-      result = `(${key}='${checkType(value)}')`;
+      result = `(${key}=${esc(value)})`;
       break;
     case 'NEQ':
-      result = `(${key}<>'${checkType(value)}')`;
+      result = `(${key}<>${esc(value)})`;
       break;
     case 'GT':
-      result = `(${key}>'${checkType(value)}')`;
+      result = `(${key}>${esc(value)})`;
       break;
     case 'EGT':
-      result = `(${key}>='${checkType(value)}')`;
+      result = `(${key}>=${esc(value)})`;
       break;
     case 'LT':
-      result = `(${key}<'${checkType(value)}')`;
+      result = `(${key}<${esc(value)})`;
       break;
     case 'ELT':
-      result = `(${key}<='${checkType(value)}')`;
+      result = `(${key}<=${esc(value)})`;
       break;
     case 'LIKE':
-      result = `(${key} LIKE '${checkType(value)}')`;
+      result = `(${key} LIKE ${esc(value)})`;
       break;
     case 'NOTLIKE':
-      result = `(${key} NOT LIKE '${checkType(value)}')`;
+      result = `(${key} NOT LIKE ${esc(value)})`;
       break;
     case 'BETWEEN':
-      result = `(${key} BETWEEN ${value.replace(',', ' AND ')})`;
+      btArr = isType(value, 'array') ? value : String(value).split(',');
+      btStr = btArr.slice(0, 2).map(v => esc(v)).join(' AND ');
+      result = `(${key} BETWEEN ${btStr})`;
       break;
     case 'NOTBETWEEN':
-      result = `(${key} NOT BETWEEN ${value.replace(',', ' AND ')})`;
+      btArr = isType(value, 'array') ? value : String(value).split(',');
+      btStr = btArr.slice(0, 2).map(v => esc(v)).join(' AND ');
+      result = `(${key} NOT BETWEEN ${btStr})`;
       break;
     case 'IN':
       if (isType(value, 'array')) {
-        value.map((v, i) => {
-          let flag = i !== value.length - 1 ? ',' : '';
-          str += "'" + v + "'" + flag;
-        });
+        str = value.map(v => esc(v)).join(',');
       } else {
-        str = value;
+        str = String(value).split(',').map(v => esc(v)).join(',');
       }
       result = `(${key} IN (${str}))`;
       break;
     case 'NOTIN':
       if (isType(value, 'array')) {
-        value.map((v, i) => {
-          let flag = i !== value.length - 1 ? ',' : '';
-          str += "'" + v + "'" + flag;
-        });
+        str = value.map(v => esc(v)).join(',');
       } else {
-        str = value;
+        str = String(value).split(',').map(v => esc(v)).join(',');
       }
       result = `(${key} NOT IN (${str}))`;
       break;
     case 'OR':
       if (isType(value, 'array')) {
-        value.map((v, i) => {
-          let flag = i !== value.length - 1 ? ',' : '';
-          str += "'" + v + "'" + flag;
-        });
+        str = value.map(v => esc(v)).join(',');
       } else {
-        str = value;
+        str = String(value).split(',').map(v => esc(v)).join(',');
       }
       result = `(${key} OR (${str}))`;
       break;
@@ -474,7 +595,7 @@ function expressionQuery(par_key, mark, value, _type, isLastOne) {
       result = `(${key} IS NOT NULL )`;
       break;
     default:
-      result = `(${key}=${checkType(value)})`;
+      result = `(${key}=${esc(value)})`;
   }
   return isLastOne ? `${result} ` : `${result} ${_type} `;
 }
@@ -749,6 +870,18 @@ class Base {
     this.sqlObj.data = newData;
     return this;
   }
+  _checkExpressionWhitelist(value, pattern, method) {
+    if (!pattern.test(value)) {
+      throw new Error('[h-mysql] ' + method + ' 参数包含非法字符，仅允许字段名/别名/asc/desc/比较符等简单表达式!');
+    }
+  }
+  _normalizeLimitNumber(value, method) {
+    let num = Math.floor(Number(value));
+    if (!Number.isFinite(num) || num < 0) {
+      throw new Error('[h-mysql] ' + method + ' 的参数必须为非负整数!');
+    }
+    return num;
+  }
   order(opt) {
     let orderby = 'ORDER BY';
     if (typeof opt === 'object') {
@@ -757,15 +890,21 @@ class Base {
     if (opt === '' || opt.length === 0 || opt === undefined) {
       this.sqlObj.order = '';
     } else {
+      this._checkExpressionWhitelist(String(opt), /^[a-zA-Z0-9_.,\s`+=<>]+$/, 'order()');
       this.sqlObj.order = `${orderby} ${opt}`;
     }
     return this;
   }
   limit(...args) {
+    // 兼容历史数组传参：limit([10,20]) 等价 limit(10,20)
+    if (args.length === 1 && Array.isArray(args[0])) {
+      args = args[0];
+    }
     if (args.length > 2) {
       throw new Error('limit()的参数为不能大于两个!');
     } else {
-      this.sqlObj.limit = `LIMIT ${args.join(',')}`;
+      let nums = args.map(v => this._normalizeLimitNumber(v, 'limit()'));
+      this.sqlObj.limit = `LIMIT ${nums.join(',')}`;
     }
     return this;
   }
@@ -774,6 +913,11 @@ class Base {
       let [begin, end] = args;
       begin = begin || this.pageNum;
       end = end || this.pageSize;
+      begin = this._normalizeLimitNumber(begin, 'page()');
+      end = this._normalizeLimitNumber(end, 'page()');
+      if (begin < 1 || end < 1) {
+        throw new Error('page()的参数为两个正整数!');
+      }
       begin = (begin - 1) * end;
       this.sqlObj.limit = `LIMIT ${begin}, ${end}`;
     } else {
@@ -820,10 +964,16 @@ class Base {
     return this;
   }
   group(field) {
+    if (field) {
+      this._checkExpressionWhitelist(String(field), /^[a-zA-Z0-9_.,\s`+=<>]+$/, 'group()');
+    }
     this.sqlObj.group = `GROUP BY ${field}`;
     return this;
   }
   having(field) {
+    if (field) {
+      this._checkExpressionWhitelist(String(field), /^[a-zA-Z0-9_.,\s`()+\-*%<>=!]+$/, 'having()');
+    }
     this.sqlObj.having = `HAVING ${field}`;
     return this;
   }
@@ -981,6 +1131,7 @@ function getConfig(config) {
     isPool: true,
     defaultSqlPre: '',
     isDebug: true,
+    sqlGuard: true,
     ...config
   };
 }

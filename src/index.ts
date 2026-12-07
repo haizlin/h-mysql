@@ -24,7 +24,8 @@ function getConfig(config:conf){
         isPool: true,
         defaultSqlPre: '', // 前缀
         isDebug: true,
-        
+        sqlGuard: true, // SQL 注入防护开关：默认开启
+
         ...config
     };
 }

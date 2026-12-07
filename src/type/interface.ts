@@ -14,6 +14,7 @@ export interface conf {
     isDebug?: boolean,
     isPool?: boolean,
     defaultSqlPre?: string,
+    sqlGuard?: boolean, // SQL 注入防护开关（默认开启）：拦截堆叠语句与 SLEEP/BENCHMARK 等危险语法
 }
 
 export interface sqlObj {

@@ -17,7 +17,7 @@ export default class Core {
      */
     connect() {
         // 分离自定义配置，只把 mysql2 认识的连接配置传给 createPool/createConnection
-        const { isPool, isDebug, defaultSqlPre, ...dbConfig } = this.config;
+        const { isPool, isDebug, defaultSqlPre, sqlGuard, ...dbConfig } = this.config;
 
         if (isPool) {
             this.connection = mysql.createPool(dbConfig);
@@ -98,6 +98,8 @@ export default class Core {
                 );
                 throw err;
             }
+            // ========== SQL 注入防护（框架层兜底防线） ==========
+            this._checkSqlGuard(sqlstring);
         }
 
         this.sqlObj = {};
@@ -248,6 +250,154 @@ export default class Core {
     }
 
     /**
+     * SQL 注入防护（框架层兜底防线）
+     * 背景：业务层存在 `LIKE '%${keyword}%'` 这类字符串拼接 SQL 的写法，用户输入可逃逸出字符串字面量注入恶意 SQL。
+     * 原理：先剥离字符串字面量与注释，得到 SQL 的"结构视图"，再对结构做两类检测：
+     *   1) 堆叠语句：结构视图中出现分号分隔的多条语句（驱动默认单语句执行，堆叠语句必为注入尝试）
+     *   2) 危险函数/语法出现在结构中：SLEEP(、BENCHMARK(、LOAD_FILE(、GET_LOCK(、INTO OUTFILE/DUMPFILE、OR 1=1 恒真式
+     * 说明：
+     *   - 字符串字面量内部的这些词（如用户搜索关键词本身含 "sleep"、"1=1"）不会进入结构视图，不会误报；
+     *   - UNION 查询不在拦截范围（业务存在合法 UNION ALL 表级拼接，如 monitor 模块）；
+     *     联合注入的前置条件是逃逸字符串字面量，该向量已由 ORM 全值转义与业务层 tools.escape 根治；
+     *   - information_schema 结构级探测已拦截（字符串字面量内的该词不受影响）；
+     *   - 版本注释（斜杠星感叹号开头）中的内容 MySQL 会执行，因此保留在结构视图中参与检测，防止攻击者借版本注释隐藏 payload；
+     *   - 本防护是兜底而非根治，根治仍需业务层使用 ? 占位符（query(sql, values)）或 mysql.escape() 转义。
+     * 可通过配置 sqlGuard: false 关闭。
+     */
+    _checkSqlGuard(sql: string) {
+        if (this.config.sqlGuard === false) return;
+        if (typeof sql !== 'string' || sql.length === 0) return;
+
+        let structure = this._extractSqlStructure(sql);
+
+        // 1) 堆叠语句检测：去掉末尾收尾分号后，结构中不允许再出现分号
+        let body = structure.trim();
+        if (body.endsWith(';')) {
+            body = body.slice(0, -1);
+        }
+        if (body.indexOf(';') > -1) {
+            this._throwSqlGuardError('检测到堆叠语句（一次请求只允许执行一条 SQL）', sql);
+        }
+
+        // 2) 危险函数/语法检测（大小写不敏感，仅在结构视图中匹配）
+        //    覆盖注入分类图六大通道：时间盲注、报错注入、带外/文件操作、堆叠、系统库探测、布尔盲注恒真式
+        let dangerRules: Array<{ name: string, pattern: RegExp }> = [
+            // 时间盲注（页面无差异靠延迟推断，MySQL 8.0 下 SLEEP/BENCHMARK 依然有效）
+            { name: 'SLEEP() 时间盲注函数', pattern: /\bSLEEP\s*\(/i },
+            { name: 'BENCHMARK() 时间盲注函数', pattern: /\bBENCHMARK\s*\(/i },
+            // 报错注入（updatexml/extractvalue 的 XPATH 报错与 floor(rand()) 主键冲突报错在 MySQL 8.0 依然可用，
+            // 是无回显场景拿数据的核心载荷；业务运行时零使用，可安全拦截）
+            { name: 'UPDATEXML() 报错注入函数', pattern: /\bUPDATEXML\s*\(/i },
+            { name: 'EXTRACTVALUE() 报错注入函数', pattern: /\bEXTRACTVALUE\s*\(/i },
+            { name: 'FLOOR(RAND()) 主键冲突报错注入', pattern: /\bFLOOR\s*\(\s*RAND\s*\(/i },
+            // 带外/文件操作
+            { name: 'LOAD_FILE() 文件读取函数', pattern: /\bLOAD_FILE\s*\(/i },
+            { name: 'LOAD DATA 文件导入语法', pattern: /\bLOAD\s+DATA\b/i },
+            { name: 'INTO OUTFILE/DUMPFILE 文件写入语法', pattern: /\bINTO\s+(OUTFILE|DUMPFILE)\b/i },
+            // 锁挂起与库表结构探测
+            { name: 'GET_LOCK() 锁函数', pattern: /\bGET_LOCK\s*\(/i },
+            { name: 'information_schema 系统库探测（联合注入取表结构的必经通道，业务运行时零使用）', pattern: /\binformation_schema\b/i },
+            // 布尔盲注恒真式（业务拼接起点只有 WHERE 1=1 形态，AND/OR 1=1 均无合法使用）
+            { name: 'OR 1=1 恒真式注入', pattern: /\bOR\s+1\s*=\s*1\b/i },
+            { name: 'AND 1=1 恒真式注入', pattern: /\bAND\s+1\s*=\s*1\b/i }
+        ];
+        for (let rule of dangerRules) {
+            if (rule.pattern.test(structure)) {
+                this._throwSqlGuardError('检测到危险语法：' + rule.name, sql);
+            }
+        }
+    }
+
+    /**
+     * 抛出 SQL 防护拦截错误，并输出结构化日志（与 [SQL Exec] 日志格式一致，便于采集与告警）
+     */
+    _throwSqlGuardError(reason: string, sql: string): never {
+        console.log(JSON.stringify({
+            type: '[SQL Guard]',
+            action: 'block',
+            '@timestamp': new Date().toISOString(),
+            reason: reason,
+            sql: sql.trim()
+        }));
+        throw new Error('[h-mysql] SQL 注入防护拦截：' + reason + '。\nSQL: ' + sql);
+    }
+
+    /**
+     * 剥离字符串字面量与注释，返回 SQL 的"结构视图"
+     * - '...' / "..." / `...` 整体替换为 ? 占位符（保持词法边界），内部内容不进入结构视图
+     * - # 注释、-- 注释（MySQL 要求 -- 后跟空白）剥离到行尾
+     * - 常规块注释剥离；版本注释（斜杠星感叹号开头）会被 MySQL 执行，其中内容保留参与检测
+     * - MySQL 字符串转义（\' 与 '' 双写引号）已正确处理
+     */
+    _extractSqlStructure(sql: string): string {
+        let result = '';
+        let len = sql.length;
+        let i = 0;
+        while (i < len) {
+            let ch = sql[i];
+
+            // 字符串字面量 / 反引号标识符：整体剥离
+            if (ch === "'" || ch === '"' || ch === '`') {
+                let quote = ch;
+                i++;
+                while (i < len) {
+                    // 反斜杠转义（反引号内不生效）
+                    if (sql[i] === '\\' && quote !== '`') {
+                        i += 2;
+                        continue;
+                    }
+                    // 双写引号转义（'' 或 ""），反引号内不生效
+                    if (sql[i] === quote && quote !== '`' && sql[i + 1] === quote) {
+                        i += 2;
+                        continue;
+                    }
+                    if (sql[i] === quote) {
+                        break;
+                    }
+                    i++;
+                }
+                i++; // 跳过闭合引号（若 SQL 语法本身不闭合，扫描到串尾自然结束）
+                result += '?';
+                continue;
+            }
+
+            // 行注释：# 或 -- （-- 后必须跟空白/行尾，符合 MySQL 语法）
+            if (ch === '#') {
+                while (i < len && sql[i] !== '\n') i++;
+                continue;
+            }
+            if (ch === '-' && sql[i + 1] === '-') {
+                let next = sql[i + 2];
+                if (next === undefined || next === ' ' || next === '\t' || next === '\n' || next === '\r') {
+                    while (i < len && sql[i] !== '\n') i++;
+                    continue;
+                }
+            }
+
+            // 块注释：常规注释剥离；/*! 版本注释会被 MySQL 执行，内容保留在结构视图中
+            if (ch === '/' && sql[i + 1] === '*') {
+                let isVersionComment = sql[i + 2] === '!';
+                i += 2;
+                while (i < len && !(sql[i] === '*' && sql[i + 1] === '/')) {
+                    if (isVersionComment) {
+                        result += sql[i];
+                    }
+                    i++;
+                }
+                i += 2; // 跳过 */
+                // 关键：剥离注释后必须补一个空格。MySQL 中块注释等价于分词边界（如 OR/**/SLEEP(5) 是合法 SQL），
+                // 若直接拼接会变成 ORSLEEP 一个词，攻击载荷将绕过词边界检测（\bSLEEP 等）
+                result += ' ';
+                continue;
+            }
+
+            result += ch;
+            i++;
+        }
+        return result;
+    }
+
+    /**
      * 事务执行（按参数类型分流）
      * - 传入回调函数（推荐用法）：在连接池的专用连接上执行，beginTransaction/commit/rollback 自动管理，
      *   回调收到 promise 风格的 tQuery(sql, values)，任一语句抛错自动回滚，回调返回值作为事务结果
@@ -317,6 +467,8 @@ export default class Core {
                 // 事务内查询：支持 ? 占位符 + values，返回 promise
                 // 兼容两种用法：await t(sql, values) 直接调用，或 await t.query(sql, values) 对象风格
                 const tQuery: any = (sql: string, values?: any[]) => new Promise((res, rej) => {
+                    // SQL 注入防护：与 execSql 主路径同一套拦截规则
+                    _this._checkSqlGuard(String(sql || ''));
                     let preTime = new Date().getTime();
                     const queryCallback = (qErr: any, result: any) => {
                         console.log(JSON.stringify({
